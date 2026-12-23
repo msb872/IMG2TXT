@@ -351,12 +351,14 @@
   }
 
   function resizeCanvasForImage(img) {
-    const maxW = 900;
-    const scale = Math.min(1, maxW / img.naturalWidth);
-    const w = Math.max(1, Math.round(img.naturalWidth * scale));
-    const h = Math.max(1, Math.round(img.naturalHeight * scale));
-    canvas.width = w;
-    canvas.height = h;
+    const angle = degToRad(currentRotateDeg);
+    const absCos = Math.abs(Math.cos(angle));
+    const absSin = Math.abs(Math.sin(angle));
+    const rotatedW = Math.max(1, Math.round(img.naturalWidth * absCos + img.naturalHeight * absSin));
+    const rotatedH = Math.max(1, Math.round(img.naturalWidth * absSin + img.naturalHeight * absCos));
+    const scale = Math.min(1, 900 / rotatedW, 1200 / rotatedH);
+    canvas.width = Math.max(1, Math.round(rotatedW * scale));
+    canvas.height = Math.max(1, Math.round(rotatedH * scale));
   }
 
   function normalizeRect(r) {
@@ -429,7 +431,8 @@
       return;
     }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(currentImage, 0, 0, canvas.width, canvas.height);
+    const rotated = makeRotatedCanvasFromImage(currentImage, currentRotateDeg);
+    ctx.drawImage(rotated.canvas, 0, 0, canvas.width, canvas.height);
     if (cropRect) {
       const r = normalizeRect(cropRect);
       if (r.w > 6 && r.h > 6) {
@@ -569,42 +572,30 @@
   async function makeRotatedCroppedBlob() {
     const n = cropRect ? normalizeRect(cropRect) : null;
     if (!n || n.w < 8 || n.h < 8) return null;
-    const naturalW = currentImage.naturalWidth;
-    const naturalH = currentImage.naturalHeight;
-    const scaleX = naturalW / canvas.width;
-    const scaleY = naturalH / canvas.height;
-    const rectInNatural = {
-      x: Math.min(n.x * scaleX, naturalW),
-      y: Math.min(n.y * scaleY, naturalH),
-      w: Math.min(n.w * scaleX, naturalW),
-      h: Math.min(n.h * scaleY, naturalH)
-    };
+
+    // Crop coordinates refer to the rotated preview shown to the user.
     const rot = makeRotatedCanvasFromImage(currentImage, currentRotateDeg);
-    const rotBBox = mapNaturalRectToRotatedBBox(rectInNatural, currentRotateDeg, naturalW, naturalH, rot.outW, rot.outH);
-    const sx = Math.max(0, Math.min(rot.outW - 1, rotBBox.x));
-    const sy = Math.max(0, Math.min(rot.outH - 1, rotBBox.y));
-    const sw = Math.max(1, Math.min(rot.outW - sx, rotBBox.w));
-    const sh = Math.max(1, Math.min(rot.outH - sy, rotBBox.h));
-    const c = document.createElement("canvas");
-    c.width = sw;
-    c.height = sh;
-    const cctx = c.getContext("2d");
-    cctx.drawImage(rot.canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-    c.toBlob(blob => {
-      if (blob) {
-        debugCropImg.style.display = "block";
-        debugCropImg.src = URL.createObjectURL(blob);
-      } else {
-        debugCropImg.style.display = "none";
-        debugCropImg.src = "";
-      }
-    }, "image/png");
-    return new Promise((resolve, reject) => {
-      c.toBlob(b => {
-        if (!b) return reject(new Error("Crop blob null"));
-        resolve(b);
-      }, "image/png");
+    const scaleX = rot.outW / canvas.width;
+    const scaleY = rot.outH / canvas.height;
+    const sx = Math.max(0, Math.min(rot.outW - 1, Math.floor(n.x * scaleX)));
+    const sy = Math.max(0, Math.min(rot.outH - 1, Math.floor(n.y * scaleY)));
+    const ex = Math.max(sx + 1, Math.min(rot.outW, Math.ceil((n.x + n.w) * scaleX)));
+    const ey = Math.max(sy + 1, Math.min(rot.outH, Math.ceil((n.y + n.h) * scaleY)));
+    const sw = ex - sx, sh = ey - sy;
+    const cropCanvas = document.createElement("canvas");
+    cropCanvas.width = sw;
+    cropCanvas.height = sh;
+    const cropCtx = cropCanvas.getContext("2d");
+    if (!cropCtx) throw new Error("Crop canvas context unavailable");
+    cropCtx.drawImage(rot.canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    const blob = await new Promise((resolve, reject) => {
+      cropCanvas.toBlob(result => result ? resolve(result) : reject(new Error("Crop blob null")), "image/png");
     });
+    if (debugCropImg.dataset.objectUrl) URL.revokeObjectURL(debugCropImg.dataset.objectUrl);
+    debugCropImg.src = URL.createObjectURL(blob);
+    debugCropImg.dataset.objectUrl = debugCropImg.src;
+    debugCropImg.style.display = "block";
+    return blob;
   }
 
   function mergeTexts(faText, enText) {
@@ -844,16 +835,25 @@ saveBtn.onclick = () => {
   }
 };
 
-  rotApplyBtn.onclick = () => {
-    const v = Number(rotDegInput.value);
-    if (Number.isFinite(v)) currentRotateDeg = ((v % 360) + 360) % 360;
-    statusEl.innerText = "Rotate اعمال شد (برای OCR)";
-  };
-  rotResetBtn.onclick = () => {
-    rotDegInput.value = 0;
-    currentRotateDeg = 0;
-    statusEl.innerText = "Rotate ریست شد (برای OCR)";
-  };
+  function applyRotation(value) {
+    if (!Number.isFinite(value)) {
+      statusEl.innerText = "زاویه چرخش معتبر نیست";
+      return;
+    }
+    currentRotateDeg = ((value % 360) + 360) % 360;
+    rotDegInput.value = currentRotateDeg;
+    cropRect = null;
+    lineBoxes = [];
+    lineTextsById = new Map();
+    lineOutput.textContent = "—";
+    cropOcrBtn.disabled = true;
+    clearCropBtn.disabled = true;
+    if (currentImage) resizeCanvasForImage(currentImage);
+    redraw();
+    statusEl.innerText = "چرخش روی تصویر اعمال شد";
+  }
+  rotApplyBtn.onclick = () => applyRotation(Number(rotDegInput.value));
+  rotResetBtn.onclick = () => applyRotation(0);
 
   function resetState() {
     cropRect = null;
@@ -870,6 +870,10 @@ saveBtn.onclick = () => {
     clearCropBtn.disabled = true;
     debugCropImg.style.display = "none";
     debugCropImg.src = "";
+    if (debugCropImg.dataset.objectUrl) {
+      URL.revokeObjectURL(debugCropImg.dataset.objectUrl);
+      delete debugCropImg.dataset.objectUrl;
+    }
   }
 
   function loadFile(file) {
@@ -878,12 +882,13 @@ saveBtn.onclick = () => {
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.onload = () => {
+      URL.revokeObjectURL(url);
       hasImage = true;
       currentImage = img;
+      currentRotateDeg = 0;
       resizeCanvasForImage(img);
       redraw();
       statusEl.innerText = "آماده";
-      currentRotateDeg = 0;
       rotDegInput.value = 0;
       lineBoxes = [];
       lineTextsById = new Map();
@@ -891,14 +896,12 @@ saveBtn.onclick = () => {
       enableOutputButtons();
     };
     img.onerror = () => {
+      URL.revokeObjectURL(url);
       hasImage = false;
       currentImage = null;
       statusEl.innerText = "خطا در لود تصویر";
     };
     img.src = url;
-    img.onloadend = () => {
-      try { URL.revokeObjectURL(url); } catch {}
-    };
   }
 
   fileInput.onchange = () => {
